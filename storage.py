@@ -6,6 +6,8 @@ storage and an aggregated portfolio of storage assets.
 
 Notes: The storage base class is technology agnostic, but child classes are
 icluded that are parameterised for Li-Ion, hydrogen, and thermal storage.
+
+Hydrogen improvements are a work in progress
 """
 
 import copy
