@@ -548,15 +548,13 @@ class StorageModel:
         else:
             # there is insufficient storage to meet shortfall
             # work out how much demand is missed
-            self.missed_demand[t] = deficit + largest_out * self.eff_out / (
-                100 * self.t_res
-            )
+            self.missed_demand[t] = deficit + largest_out  /  self.t_res   # CORRECTION: self.eff_out was removed as it was already counted before
+            
             # we're discharging the max amount possible
             self.en_out += largest_out
 
-            self.remaining_surplus[t] = deficit + largest_out * self.eff_out / (
-                100 * self.t_res
-            )
+            self.remaining_surplus[t] = deficit + largest_out  /  self.t_res   # CORRECTION: self.eff_out was removed as it was already counted before
+            
             if t >= self.start_up_time:
                 shortfall = True
                 self.charge -= largest_out * 100 / self.eff_out
@@ -1091,54 +1089,76 @@ class MultipleStorageAssets:
                     for hourinfutureprediction in range(lengthoftimehorizon):
                         this_surplus = surplus[t + hourinfutureprediction]
 
+                        # -----------------------
+                        # FORCAST CHARGING
+                        # -----------------------
+
                         if this_surplus >= 0:
-
                             for i in range(self.n_assets):
-                                if this_surplus > 0:
-                                    storelevels[c_order[i]] += (
-                                        this_surplus
-                                        * self.units[c_order[i]].eff_in
-                                        / 100
-                                    )
+                                if this_surplus <=0:
+                                    break
+                                idx = c_order[i]           # idx is index storage
+                                unit = self.units[idx]     # unit is the storage object
 
-                                    if (
-                                        storelevels[c_order[i]]
-                                        > maxcapacity[c_order[i]]
-                                    ):
-                                        # if the store is full, then only part of the surplus can be stored
-                                        this_surplus -= (
-                                            (
-                                                storelevels[c_order[i]]
-                                                - maxcapacity[c_order[i]]
-                                            )
-                                            * self.units[c_order[i]].eff_in
-                                            / 100
-                                        )
-                                        storelevels[c_order[i]] = maxcapacity[
-                                            c_order[i]
-                                        ]
-                                    else:
-                                        # if the store is not full, then the surplus is all stored
-                                        this_surplus = 0
+                                #Grid-side energy available during this timestep
+                                available_input = this_surplus * t_res
+
+                                #Grid-side energy required to fill remaining storage space
+                                remaining_capacity = maxcapacity[idx] - storelevels[idx]
+
+                                max_input_from_space = (
+                                    remaining_capacity * 100 / unit.eff_in
+                                )
+
+                                #Actual grid-side energy that can be accepted
+                                charge_input = min(
+                                    available_input,
+                                    unit.max_c,
+                                    max_input_from_space,
+                                )
+
+                                #Update predicted stored energy
+                                storelevels[idx] += (
+                                    charge_input * unit.eff_in / 100
+                                )
+
+                                #Update remaining grid surplus
+                                this_surplus -= charge_input / t_res
+
+                        # --------------------
+                        # FORCAST DISCHARGING
+                        # --------------------
+
                         elif this_surplus < 0:
                             for i in range(self.n_assets):
-                                if this_surplus < 0:
-                                    storelevels[d_order[i]] += (
-                                        this_surplus
-                                        * 100
-                                        / self.units[d_order[i]].eff_out
-                                    )
-                                    if storelevels[d_order[i]] < 0:
-                                        # in this case, the store has been discharged more than it can be, so we'll set it to zero. We'll then reduce the surplus
-                                        # by the amount that was discharged
-                                        this_surplus += (
-                                            storelevels[d_order[i]]
-                                            * 100
-                                            / self.units[d_order[i]].eff_out
-                                        )
-                                        storelevels[d_order[i]] = 0
-                                    else:
-                                        this_surplus = 0
+                                if this_surplus >= 0:
+                                    break
+
+                                idx = d_order[i]         # idx is index storage
+                                unit = self.units[idx]   # unit is the storage object
+
+                                #Grid-side energy required this timestep
+                                required_output = (-this_surplus) * t_res
+
+                                #Maximum grid-side energy available from stored energy
+                                available_from_energy = (
+                                    storelevels[idx] * unit.eff_out / 100
+                                )
+
+                                #Actual grid-side energy that can be delivered
+                                discharge_output = min(
+                                    required_output,
+                                    unit.max_d,
+                                    available_from_energy,
+                                )
+
+                                #Remove corresponding internal stored energy
+                                storelevels[idx] -= (
+                                    discharge_output * 100 / unit.eff_out
+                                )
+
+                                #Reduce remaining deficit
+                                this_surplus += discharge_output / t_res
 
                         summedstorelevels = sum(storelevels)
                         if summedstorelevels <= 0:
@@ -1157,12 +1177,7 @@ class MultipleStorageAssets:
                     else:
                         #if we dont need to discharge to avoid shortfall, we might still discharge to power our flexible demand
                         thisflexibledemand = flexible_demand
-                        for DispatchableAsset in self.DispatchableAssetList:
-                            dummy_surplus, thisflexibledemand = DispatchableAsset.dispatch(
-                                t, 0, thisflexibledemand
-                            )
-                        self.flexible_demandtimeseries[t] = (
-                            flexible_demand - thisflexibledemand)    
+ 
                 for i in range(self.n_assets):
                     self.units[i].SOC.append(self.units[i].charge)
 
@@ -1176,6 +1191,21 @@ class MultipleStorageAssets:
                                 remaining_surplus[t] - t_surplus
                             )
                         t_surplus = self.units[d_order[i]].remaining_surplus[t]
+
+                if not thisdispatch:
+                    for DispatchableAsset in self.DispatchableAssetList:
+                        t_surplus, thisflexibledemand = DispatchableAsset.dispatch(
+                            t,
+                            t_surplus,
+                            thisflexibledemand,
+                        )
+
+                        remaining_surplus[t] = t_surplus
+
+                    self.flexible_demandtimeseries[t] = (
+                        flexible_demand - thisflexibledemand
+                    )
+                        
 
                 if remaining_surplus[t] < 0:
                     if t > start_up_time:
