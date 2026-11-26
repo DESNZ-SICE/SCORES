@@ -1,4 +1,5 @@
 Cartopy
+dask
 geopandas
 matplotlib
 numpy
@@ -9,3 +10,7 @@ pyproj
 scikit_learn
 scipy
 tqdm
+xarray
+netCDF4
+openpyxl
+utide

@@ -11,6 +11,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import time
 import pandas as pd
+import os
 from fns import lambda_i, c_p, get_filename
 
 
@@ -806,20 +807,36 @@ class TidalStreamTurbineModel(GenerationModel):
         year_min=2013,
         year_max=2019,
         months=list(range(1, 13)),
-        fixed_cost=445400,
-        variable_cost=0,
-        water_density=1027.0,
-        rotor_diameter=20,
-        rated_water_speed=2.91,
-        v_cut_in=0.88,
-        Cp=0.37,
-        v_cut_out=10,
         n_turbine=None,
-        turbine_size=1.47,
         data_path="",
         save_path="stored_model_runs/",
+        site_locs_file=None,
         save=False,
-        force_run=True
+        force_run=True,
+        turbine_type="LEGACY",
+        technical_params_file="params/Tidal_turbine_params.xlsx", #Takes turbine size, rotor diameter, hub height (or floating draft)
+        water_density=1027.0, 
+        rotor_diameter=None,
+        turbine_size=None,
+        rated_water_speed=None,
+        v_cut_in=None,
+        v_cut_out=None,
+        power_curve="tabulated",
+        depth_correction="rotor_equivalent", #takes barotropic currents
+        water_depth=None,
+        hub_height=None,
+        shear_exponent=1 / 7, #default from literature
+        reference_current="depth_average", #Allows for surface currents to be input
+        rotor_strips=21, #Rotor strips
+        cost_params_file="params/SCORES Cost assumptions.xlsx",
+        cost_sensitivity="Medium",
+        cost_year=2025,
+        capex=None, #takes from cost parameters
+        opex=None, #takes from cost parameters
+        variable_cost=None, #takes from cost parameters
+        lifetime=None, 
+        hurdlerate=None,
+        limits=[0, 1000000],
     ):
         """
         == description ==
@@ -833,43 +850,105 @@ class TidalStreamTurbineModel(GenerationModel):
         year_min: (int) earliest year in sumlation
         year_max: (int) latest year in simulation
         months: (Array<int>) list of months to be included in the simulation
-        fixed_cost: (float) cost incurred per MW of installation in GBP
-        variable_cost: (float) cost incurred per MWh of generation in GBP
-        water_density: (float) density of water in kg/m3
-        rotor_diameter: (float) rotor diameter in m
-        rated_wind_speed: (float) rated tidal speed in m/s
-        v_cut_in: (float) cut in tidal speed in m/s
-        Cp: (float) power coefficient, assumed constant over flow speeds
-        v_cut_out: (float) cut out tidal speed in m/s
         n_turbine: (Array<int>) number of turbines installed at each site
-        turbine_size: (float) size of each turbine in MW
         data_path: (str) path to file containing raw data
         save_path: (str) path to file where output will be saved
         save: (boo) determines whether to save the results of the run
+        turbine_type: (str) selected archetype row/column in the technical parameters file
+        technical_params_file: (str) path to file containing technical assumptions (parameters + power_curve sheets): parameters entered as keyword arguments will override these
+        water_density: (float) density of seawater in kg/m3
+        rotor_diameter: (float) rotor diameter in m
+        turbine_size: (float) rated power of one turbine in MW
+        rated_water_speed: (float) rated current speed in m/s
+        v_cut_in: (float) cut in current speed in m/s
+        v_cut_out: (float) cut out current speed in m/s
+        power_curve: (str) tabulated to use the power curve in the technical parameters file, or analytical to generate a constant-Cp curve at intervals of 0.1 m/s from the rated values above (as the wind models do when no curve is given)
+        depth_correction: (str) none, hub, or rotor_equivalent
+        water_depth: (float) total water depth in m
+        hub_height: (float) hub height above seabed in m. If not given it is loaded from the technical parameters file (a floating archetype's from water_depth minus its draft)
+        shear_exponent: (float) vertical-profile exponent
+        reference_current: (str) what the speeds in the data are: depth_average or surface. The data files do not say, so this must be set to match them
+        rotor_strips: (int) strips used for rotor_equivalent calculation
+        cost_params_file: (str) path to file containing cost assumptions: parameters entered as keyword arguments will override these
+        cost_sensitivity: (str) sensitivity of the cost parameters
+        cost_year: (int) year of the cost parameters
+        capex: (float) cost per MW of installation in GBP
+        opex: (float) yearly cost per MW of installation in GBP
+        variable_cost: (float) cost incurred per MWh of generation in GBP
+        lifetime: (int) lifetime of the generation unit in years
+        hurdlerate: (float) hurdle rate for the generation unit
+        limits: (array<float>) used for .full_optimise to define the max and min installed generation in MW ([min,max])
 
         == returns ==
         None
         """
+        
         super().__init__(
             sites,
             "Tidal Stream",
-            "Tidal Stream Energy",
+            "Tidal Stream Energy", 
             data_path=data_path,
             year_min=year_min,
             year_max=year_max,
-            cost_params_file="params/SCORES Cost assumptions.xlsx",
-            cost_year=2025,
-            limits=[0, 1000000],
+            months=months,
+            cost_params_file=cost_params_file,
+            cost_sensitivity=cost_sensitivity,
+            cost_year=cost_year,
+            capex=capex,
+            opex=opex,
+            variable_cost=variable_cost,
+            lifetime=lifetime,
+            hurdlerate=hurdlerate,
+            limits=limits,
+            save_path=save_path,
         )
+        ### Loading parameters
+        # the technical parameters (size, cut in, rated, cut out, rotor, hub height) are read from the selected archetype's row in the parameters sheet
+        self.technical_params_file = technical_params_file
+        self.floating_draft = None
+        if technical_params_file != None: #if the technical parameters file exists
+            technicalparameters = pd.read_excel(technical_params_file, sheet_name="parameters", index_col=0)
+            try:
+                parameterrow = technicalparameters.loc[turbine_type]
+            except KeyError:
+                raise Exception("Turbine type not found in technical parameters file.")
 
-        self.water_density = water_density
-        self.rotor_diameter = rotor_diameter
-        self.rated_water_speed = rated_water_speed
-        self.v_cut_in = v_cut_in
-        self.v_cut_out = v_cut_out
+            #Build parameterrow list
+            loadedturbine_size = parameterrow["Turbine Size (MW)"]
+            loadedv_cut_in = parameterrow["Cut in speed"]
+            loadedrated_water_speed = parameterrow["Rated water speed"]
+            loadedv_cut_out = parameterrow["Cut out speed"]
+            loadedrotor_diameter = parameterrow["Rotor Diameter (m)"]
+            loadedhub_height = parameterrow["Hub height (m)"]
+            # a floating device sits a fixed draft below the surface, so its hub height above the seabed depends on the site's water depth
+            self.floating_draft = parameterrow["Floating draft (m)"]
+
+        # arguments given to the constructor override the values loaded from the file
+        self.water_density = water_density #hardcoded water density
+        self.rotor_diameter = (rotor_diameter if rotor_diameter != None else loadedrotor_diameter) #Read from file
+        self.turbine_size = (turbine_size if turbine_size != None else loadedturbine_size) #Read from file
+        self.rated_water_speed = (rated_water_speed if rated_water_speed != None else loadedrated_water_speed) #Read from file
+        self.v_cut_in = v_cut_in if v_cut_in != None else loadedv_cut_in #read from file
+        self.v_cut_out = v_cut_out if v_cut_out != None else loadedv_cut_out #read from file
+        # tabulated uses the curve in the power_curve sheet, analytical builds a
+        # constant-Cp curve from the rated values as the wind models do
+        self.power_curve = power_curve
         self.n_turbine = n_turbine
-        self.turbine_size = turbine_size
-        self.Cp = Cp
+        # the vertical profile settings below are only used if depth_correction is applied
+        self.depth_correction = depth_correction
+        self.water_depth_override = water_depth
+        self.water_depth = None
+        # hub height above the seabed: blank in the file for a floating archetype
+        # (worked out from the water depth later) and for one with no evidenced hub height
+        self.hub_height = hub_height if hub_height != None else loadedhub_height
+        self.shear_exponent = shear_exponent
+        self.reference_current = reference_current
+        self.rotor_strips = rotor_strips
+        self.turbine_type = turbine_type
+        self.site_locs_file = site_locs_file
+        site_locs = pd.read_csv(os.path.join(self.data_path, "site_locs.csv"))
+        self.site_depths = dict(zip(site_locs["Site"], site_locs["Waterdepth_m"].astype(float)))
+
 
         file_name = get_filename(sites, "tidal", year_min, year_max, months)
         if file_name == "":
@@ -879,6 +958,95 @@ class TidalStreamTurbineModel(GenerationModel):
             self.run_model()
             if save is True:
                 self.save_run(self.save_path + file_name)
+
+    def load_tidal_power_curve(self):
+        """Load the power curve for the selected turbine archetype"""
+        # one column of power (MW) per archetype, named as turbine_type, against speed_m_s
+        curve_data = pd.read_excel(self.technical_params_file, sheet_name="power_curve")
+
+        #Error handling is speed or turbine type not present
+        if "speed_m_s" not in curve_data.columns:
+            raise ValueError("Tidal power curve sheet must contain speed_m_s.")
+        if self.turbine_type not in curve_data.columns: #if the archetype does not have a power curve
+            raise ValueError(
+                "Tidal power curve sheet does not contain {!r}.".format(
+                    self.turbine_type
+                )
+            )
+
+        #load power curves from excel into numpy lists
+        speeds = curve_data["speed_m_s"].to_numpy(dtype=float)
+        powers = curve_data[self.turbine_type].to_numpy(dtype=float)
+
+        return speeds, powers
+
+    def tidal_speed_at_height(self, reference_speed, height_above_bed):
+        """Return current speed at one height above the seabed."""
+        # power-law profile: the speed rises with the height z above the seabed as
+        # (z / water_depth) ** shear_exponent, so it is zero at the seabed and
+        # equal to the surface speed at the surface
+
+        ##Surface currents can be simply extrapolated downwards
+        if self.reference_current == "surface":
+            return reference_speed * np.power(
+                height_above_bed / self.water_depth, self.shear_exponent
+            )
+        #barotropic(depth_averaged) currents need an additional term to account for shear law being from surface.
+        elif self.reference_current == "depth_average":
+            # averaged over the water depth that profile is surface speed / (1 + exponent),
+            # so the factor (1 + exponent) makes it average back to the supplied speed
+            return ((1 + self.shear_exponent)* reference_speed* np.power(height_above_bed / self.water_depth, self.shear_exponent))
+        raise ValueError("reference_current must be surface or depth_average.")
+
+    def apply_tidal_depth_correction(self, reference_speed):
+        """Apply the selected tidal depth correction to reference speed."""
+
+        #For floating turbines:
+        # As they have no fixed hub height, the rotor height is defined as sitting at a draft below the surface, so its hub height above the seabed comes from the water depth.
+        if pd.isna(self.hub_height) and pd.notna(self.floating_draft): #if floating_draft has a value and hub_height does not, it is a floating turbine
+            if self.water_depth is not None:
+                self.hub_height = self.water_depth - self.floating_draft
+              
+        if self.water_depth is None or pd.isna(self.hub_height): #check if we are missing depth or hub height
+            raise ValueError("water_depth and hub_height are required for depth correction.")
+        #Check if the hub-height is plausible - the turbine will sit in the water collumn
+        if (
+            self.water_depth <= 0
+            or self.hub_height <= 0
+            or self.hub_height >= self.water_depth
+        ):
+            raise ValueError("hub_height must be between the seabed and surface.")
+
+        # hub: the speed at the hub height only - simplest but inaccurate for high water collumn occupation
+        if self.depth_correction == "hub":
+            return self.tidal_speed_at_height(reference_speed, self.hub_height)
+
+        # rotor_equivalent: from IEC TS 62600-200 the rotor disc is cut into horizontal strips, and the
+        # speed that gives the same power is the area-weighted cube-mean of the
+        # strip speeds (power goes as speed cubed)
+
+        if self.depth_correction == "rotor_equivalent":
+            rotor_bottom = self.hub_height - self.rotor_diameter / 2 #define bottom of rotor
+            rotor_top = self.hub_height + self.rotor_diameter / 2 #define top of rotor
+            # the rotor must fit between the seabed and the surface - maybe should be in all depth_correction modes
+            if rotor_bottom <= 0:
+                raise ValueError("Tidal rotor intersects the seabed.")
+            if rotor_top >= self.water_depth:
+                raise ValueError("Tidal rotor intersects the free surface.")
+            if self.rotor_strips < 1:
+                raise ValueError("rotor_strips must be at least 1.")
+
+            # strip_heights are the strip centres, measured up from the seabed
+            strip_height = self.rotor_diameter / self.rotor_strips #divide into strips
+            strip_heights = rotor_bottom + (np.arange(self.rotor_strips) + 0.5) * strip_height #locations of the centre of each strip
+            # a strip's area is its width (a chord of the rotor circle at that height) times its thickness
+            strip_areas = (2* np.sqrt((self.rotor_diameter / 2) ** 2 - (strip_heights - self.hub_height) ** 2)* strip_height)
+            # the profile is proportional to the reference speed, so the strip speeds for a reference speed of 1 give one factor that applies to every hour
+            strip_speeds = self.tidal_speed_at_height(1.0, strip_heights) # speed at centroid of strip. Reference speed of 1 means strip speeds are multiplication factors not actual speeds.
+            rotor_factor = np.power(np.sum(strip_speeds**3 * strip_areas) / np.sum(strip_areas), 1 / 3) #converts the reference speed into a rotor equivalent speed
+            return reference_speed * rotor_factor
+
+        raise ValueError("depth_correction must be none, hub, or rotor_equivalent.") #if not depth correction method is given
 
     def run_model(self):
         """
@@ -893,44 +1061,56 @@ class TidalStreamTurbineModel(GenerationModel):
         """
 
         if self.data_path == "":
-            raise Exception("model can not be run without a data path")
+            raise Exception("Tidal model needs a data path")
         if type(self.sites[0])!= int:
-            raise Exception("The sites must be a list of integers")
-        
-        
+            raise Exception("Tidal sites must be a list of integers")
 
-        # If no values given assume an equl distribution of turbines over sites
+        # If no n_turbine per site values given assume one turbine at each site, 
         if self.n_turbine is None:
             self.n_turbine = [1] * len(self.sites)
 
-        self.total_installed_capacity = sum(self.n_turbine) * self.turbine_size
+        ##Supplied power curve
+        # the power curve is a list of power outputs (MW) at intervals of 0.1 m/s
+        # from 0 upwards: either the tabulated curve for this archetype or a
+        # constant-Cp curve built as in the wind classes
+        if self.power_curve == "tabulated":
+            curve_speeds, Parray = self.load_tidal_power_curve()
+            # the capacity of one turbine is the highest power in the curve
+            self.turbine_size = np.max(Parray)
+        #Option to generate a power curbve    
+        elif self.power_curve == "analytical":
+            # create the power curve at intervals of 0.1, as the wind models do
+            area = np.pi * self.rotor_diameter * self.rotor_diameter / 4 #rotor area
+            curve_speeds = np.linspace(0, self.v_cut_out, int(round(self.v_cut_out * 10)) + 1)  # current speeds (m/s) at 0.1m/s intervals
+            Parray = np.zeros(len(curve_speeds))  # power output (MW) at same length as current speeds
+            # assume a fixed Cp - calculate this value using the turbine's rated speed and rated power - from wind class
+            Cp = (self.turbine_size* 1e6 / (0.5 * self.water_density * area * np.power(self.rated_water_speed, 3)))
 
-        area = np.pi * self.rotor_diameter * self.rotor_diameter / 4
+            for i in range(len(curve_speeds)):
+                if curve_speeds[i] < self.v_cut_in:
+                    continue
 
-        # create the power curve at intervals of 0.1
-        v = np.arange(0, self.v_cut_out, 0.1)  # wind speeds (m/s)
-        P = [0.0] * len(v)  # power output (MW)
+                Parray[i] = 0.5 * Cp * self.water_density * area * np.power(curve_speeds[i], 3) #P=0.5*rho*Cp*U^3
+                Parray[i] = Parray[i] / 1e6  # W to MW
 
-        # assume a fixed Cp - calculate this value using the turbine's rated wind speed and rated power
-        Cp = self.Cp
+                if Parray[i] > self.turbine_size:
+                    Parray[i] = self.turbine_size
 
-        for i in range(len(v)):
-            if v[i] < self.v_cut_in:
-                continue
+            Parray[-1] = 0.0 #turbine shuts down at its cut out speed
+        else:
+            raise ValueError("Power curve method must be specified")
+        
+        self.total_installed_capacity = sum(self.n_turbine) * self.turbine_size #total MW installed
 
-            P[i] = (
-                0.5 * Cp * self.water_density * area * np.power(v[i], 3)
-            )  # new power equation using fixed Cp
-            P[i] = P[i] / 1e6  # W to MW
-
-            if P[i] > self.turbine_size:
-                P[i] = self.turbine_size
-
-        Parray=np.array(P)
-        # Next get the tidal data
+        # Get the tidal data
+        
         for si in range(len(self.sites)):
             site = self.sites[si]
             site_speeds=[]
+            if self.water_depth_override is not None:
+                self.water_depth = float(self.water_depth_override)
+            else:
+                self.water_depth = self.site_depths[site]
 
             if self.firstdatadatetime == False:
                 with open(self.data_path + str(site) + ".csv", "r") as file:
@@ -959,33 +1139,33 @@ class TidalStreamTurbineModel(GenerationModel):
                 skiprows=1,
                 usecols=(2),
             )
-
+            
             site_speeds=site_speeds[rangeselectorindex:self.loadindex +len(self.n_good_points)]
             site_speeds = np.array(site_speeds)
             site_speeds = site_speeds.astype(float)
             site_speeds[site_speeds < 0] = 0
-            print(f"Max site speed: {np.max(site_speeds)}")
+            print(f"site {site}: water_depth={self.water_depth}", f"hub_height{self.hub_height}", f"Mean speed: {np.mean(site_speeds):.3f}", f"Max speed: {np.max(site_speeds):.3f}")
 
-            site_speeds[site_speeds >= self.v_cut_out] = (
-                self.v_cut_out
-            )  # prevents overload
-            p1s = np.floor(site_speeds / 0.1).astype(
-                int
-            )  # gets the index of the lower bound of the interpolation
-            p2s = p1s + 1  # gets the index of the upper bound of the interpolation
+            # convert the reference speed to the speed seen by the rotor (none leaves
+            # it unchanged). This is done once, before the power curve is read.
+            site_speeds = self.apply_tidal_depth_correction(site_speeds)
+
+            ##Read power curve
+            curve_step = 0.1
+            curve_cut_out = curve_speeds[-1]
+            # speeds at or above the end of the curve are held at its last point
+            site_speeds[site_speeds >= curve_cut_out] = curve_cut_out
+            # the lower and upper curve points either side of each speed, then
+            # linear interpolation between them, as in the wind models
+            p1s = np.floor(site_speeds / curve_step).astype(int)
+            p2s = p1s + 1
             p2s[p2s == len(Parray)] = p1s[p2s == len(Parray)]
-            fs = (site_speeds % 0.1) / 0.1
-            poweroutvals = (fs * Parray[p2s] + (1 - fs) * Parray[p1s]) * self.n_turbine[
-                si
-            ]  # interpolates the power output for the entire array
-            self.power_out_array[
-                rangeselectorindex - self.loadindex :
-            ] += poweroutvals  # adds the power output to the total power output array
-            self.max_possible_output += (
-                self.turbine_size * len(poweroutvals) * self.n_turbine[si]
-            )
+            fs = (site_speeds % curve_step) / curve_step
+            poweroutvals = (fs * Parray[p2s] + (1 - fs) * Parray[p1s]) * self.n_turbine[si]
+            self.power_out_array[rangeselectorindex - self.loadindex : ] += poweroutvals  # adds the power output to the total power output array
+            #print("curve length:",len(Parray))
+            self.max_possible_output += (self.turbine_size * len(poweroutvals) * self.n_turbine[si])
         
-    
         # the power values have been generated for each point. However, points with missing data are
         # still zero. The power scaled values, which are initalised at zero. Running self.scale_ouput sorts
         # this out. As we dont want to increase the capacity at this point, we just run scale_output with the
