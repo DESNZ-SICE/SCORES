@@ -19,7 +19,7 @@ site, within100= Loaderfunctions.latlongtosite([jongroatslat],[jongroatslong],ti
 sites=[int(i) for i in site]
 print(sites)
 # %%
-sites=[27000]
+
 tidalgenerator=generation.TidalStreamTurbineModel(
     sites=sites,
     year_min=2017,
