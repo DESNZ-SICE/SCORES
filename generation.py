@@ -804,7 +804,7 @@ class TidalStreamTurbineModel(GenerationModel):
     def __init__(
         self,
         sites=["all"],
-        year_min=2013,
+        year_min=2010,
         year_max=2019,
         months=list(range(1, 13)),
         n_turbine=None,
@@ -1001,6 +1001,9 @@ class TidalStreamTurbineModel(GenerationModel):
     def apply_tidal_depth_correction(self, reference_speed):
         """Apply the selected tidal depth correction to reference speed."""
 
+        if self.depth_correction == "none":
+                return reference_speed
+
         #For floating turbines:
         # As they have no fixed hub height, the rotor height is defined as sitting at a draft below the surface, so its hub height above the seabed comes from the water depth.
         if pd.isna(self.hub_height) and pd.notna(self.floating_draft): #if floating_draft has a value and hub_height does not, it is a floating turbine
@@ -1024,6 +1027,7 @@ class TidalStreamTurbineModel(GenerationModel):
         # rotor_equivalent: from IEC TS 62600-200 the rotor disc is cut into horizontal strips, and the
         # speed that gives the same power is the area-weighted cube-mean of the
         # strip speeds (power goes as speed cubed)
+
 
         if self.depth_correction == "rotor_equivalent":
             rotor_bottom = self.hub_height - self.rotor_diameter / 2 #define bottom of rotor
